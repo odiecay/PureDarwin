@@ -2035,95 +2035,123 @@ bool RavynXHCIPort::controlTransfer(UInt32 slotId, const USBSetupPacket &setup,
     SlotResources &sr = fSlots[slotId];
     if (!sr.ep0RingMem) return false;
 
-    IOLockLock(fEventLock);
-    fXferDone[slotId][1].pending = false;
-    fXferDone[slotId][1].cc = 0;
-    fXferDone[slotId][1].param = 0;
-    fXferDone[slotId][1].status = 0;
-    fXferDone[slotId][1].control = 0;
-    fXferDone[slotId][1].shortResidual = 0;
-    fXferDone[slotId][1].shortTRB = 0;
-    IOLockUnlock(fEventLock);
+    // a transaction error halts ep0 in the xhc but not in the device. a low/full speed device behind
+    // a single-TT hub produces them sporadically, and an enumeration descriptor read that gets one
+    // must not abort the whole device: soft reset ep0 and retry the request, as the interrupt path does
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        IOBufferMemoryDescriptor *xferMem = NULL;
+        if (len > 0) {
+            UInt64 mask = fDMAMask;
+            xferMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, len, mask);
+            if (!xferMem) return false;
+            if (!in) bcopy(buf, xferMem->getBytesNoCopy(), len);
+            else bzero(xferMem->getBytesNoCopy(), len);
+            dmaFlush(xferMem->getBytesNoCopy(), len);
+        }
 
-    // setup stage: the 8-byte setup packet goes directly in TRB.param (IDT)
-    UInt64 ep0Base = sr.ep0RingMem->getPhysicalAddress();
-    UInt64 setupTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
-    UInt64 setupParam;
-    bcopy(&setup, &setupParam, sizeof(setupParam));
-    UInt32 trt = (len == 0) ? TRB_SETUP_TRT_NO_DATA : (in ? TRB_SETUP_TRT_IN_DATA : TRB_SETUP_TRT_OUT_DATA);
-    pushTRB(sr.ep0Ring, sr.ep0Enqueue, sr.ep0Cycle, kRingTRBs,
-           setupParam, 8, TRB_SET_TYPE(TRB_TYPE_SETUP_STAGE) | TRB_IDT | (trt << TRB_SETUP_TRT_SHIFT));
+        IOLockLock(fEventLock);
+        fXferDone[slotId][1].pending = false;
+        fXferDone[slotId][1].cc = 0;
+        fXferDone[slotId][1].param = 0;
+        fXferDone[slotId][1].status = 0;
+        fXferDone[slotId][1].control = 0;
+        fXferDone[slotId][1].shortResidual = 0;
+        fXferDone[slotId][1].shortTRB = 0;
+        IOLockUnlock(fEventLock);
 
-    IOBufferMemoryDescriptor *xferMem = NULL;
-    UInt64 dataTRBPhys = 0;
-    if (len > 0) {
-        UInt64 mask = fDMAMask;
-        xferMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, len, mask);
-        if (!xferMem) return false;
-        if (!in) bcopy(buf, xferMem->getBytesNoCopy(), len);
-        else bzero(xferMem->getBytesNoCopy(), len);
-        dmaFlush(xferMem->getBytesNoCopy(), len);
-
-        dataTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
+        // setup stage: the 8-byte setup packet goes directly in TRB.param (IDT)
+        UInt64 ep0Base = sr.ep0RingMem->getPhysicalAddress();
+        UInt64 setupTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
+        UInt64 setupParam;
+        bcopy(&setup, &setupParam, sizeof(setupParam));
+        UInt32 trt = (len == 0) ? TRB_SETUP_TRT_NO_DATA : (in ? TRB_SETUP_TRT_IN_DATA : TRB_SETUP_TRT_OUT_DATA);
         pushTRB(sr.ep0Ring, sr.ep0Enqueue, sr.ep0Cycle, kRingTRBs,
-               xferMem->getPhysicalAddress(), len,
-               TRB_SET_TYPE(TRB_TYPE_DATA_STAGE) | (in ? TRB_DIR_IN | TRB_ISP : 0));
+               setupParam, 8, TRB_SET_TYPE(TRB_TYPE_SETUP_STAGE) | TRB_IDT | (trt << TRB_SETUP_TRT_SHIFT));
+
+        UInt64 dataTRBPhys = 0;
+        if (xferMem) {
+            dataTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
+            pushTRB(sr.ep0Ring, sr.ep0Enqueue, sr.ep0Cycle, kRingTRBs,
+                   xferMem->getPhysicalAddress(), len,
+                   TRB_SET_TYPE(TRB_TYPE_DATA_STAGE) | (in ? TRB_DIR_IN | TRB_ISP : 0));
+        }
+
+        // status stage direction is opposite the data direction, IN if there is no data
+        UInt32 statusDir = (len > 0 && !in) ? TRB_DIR_IN : (len > 0 ? 0 : TRB_DIR_IN);
+        UInt64 statusTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
+        pushTRB(sr.ep0Ring, sr.ep0Enqueue, sr.ep0Cycle, kRingTRBs,
+               0, 0, TRB_SET_TYPE(TRB_TYPE_STATUS_STAGE) | statusDir | TRB_IOC);
+
+        ringDoorbell(slotId, XHCI_DB_TARGET_CONTROL_EP0);
+
+        UInt8 cc = 0;
+        UInt64 eventTRB = 0;
+        bool ok = waitTransferEvent(slotId, 1, &cc, 1000, NULL, &eventTRB);
+        // a short data stage can complete before the status stage, so keep the dma storage
+        // and start no other control request until status completes
+        if (ok && cc == TRB_CC_SHORT_PACKET && eventTRB == dataTRBPhys)
+            ok = waitTransferEvent(slotId, 1, &cc, 1000, NULL, &eventTRB);
+        IOLockLock(fEventLock);
+        UInt32 residual = fXferDone[slotId][1].shortTRB == dataTRBPhys && dataTRBPhys
+            ? fXferDone[slotId][1].shortResidual : 0;
+        IOLockUnlock(fEventLock);
+        UInt32 actual = pdUSBTransferredLength(len, residual);
+        if (xferMem) dmaFlush(xferMem->getBytesNoCopy(), len);
+        if (ok && (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) && in && xferMem)
+            bcopy(xferMem->getBytesNoCopy(), buf, actual);
+        if (xferMem) {
+            xferMem->release();
+            xferMem = NULL;
+        }
+
+        if (ok && cc == TRB_CC_STALL) {
+            // a stalled control request halts ep0 in the xhc until it is reset
+            UInt8 cc1 = 0, cc2 = 0;
+
+            resetHaltedRing(slotId, 1, sr.ep0RingMem->getPhysicalAddress() + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB),
+                            sr.ep0Cycle, &cc1, &cc2);
+            XHCI_Log("slot %u ep0 stalled request %u, ring reset cc=%u/%u", slotId, setup.bRequest, cc1, cc2);
+            return false;
+        }
+        if (ok && (cc == TRB_CC_TRANSACTION || cc == TRB_CC_SPLIT)) {
+            // transaction and split transaction errors halt the endpoint; reset it and issue the
+            // same transfer again on the next lap. the device never saw a protocol stall
+            UInt8 cc1 = 0, cc2 = 0;
+
+            resetHaltedRing(slotId, 1, sr.ep0RingMem->getPhysicalAddress() + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB),
+                            sr.ep0Cycle, &cc1, &cc2);
+            IOLockLock(fEventLock);
+            fXferDone[slotId][1].pending = false;
+            IOLockUnlock(fEventLock);
+            XHCI_Log("slot %u ep0 transaction error cc=%u request %u len=%u, soft reset cc=%u/%u attempt %u",
+                    slotId, cc, setup.bRequest, len, cc1, cc2, attempt + 1);
+            if (cc1 == TRB_CC_SUCCESS && cc2 == TRB_CC_SUCCESS)
+                continue;
+            return false;
+        }
+        if (!ok || (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET)) {
+            XferCompletion done = fXferDone[slotId][1];
+            XHCI_Log("control transfer failed slot=%u req=%u type=%02x value=%04x index=%04x "
+                    "len=%u in=%d cc=%u ok=%d ep0Enq=%u cycle=%u "
+                    "ev[param=%016llx status=%08x control=%08x] "
+                    "trb[setup=%016llx data=%016llx status=%016llx] ERDP=%016llx USBSTS=%08x ep0state=%u",
+                    slotId, setup.bRequest, setup.bmRequestType, setup.wValue,
+                    setup.wIndex, len, in, cc, ok, sr.ep0Enqueue, sr.ep0Cycle,
+                    (unsigned long long)done.param, done.status, done.control,
+                    (unsigned long long)setupTRBPhys,
+                    (unsigned long long)dataTRBPhys,
+                    (unsigned long long)statusTRBPhys,
+                    (unsigned long long)rtRead64(XHCI_RT_IR0 + XHCI_IR_ERDP), opRead32(XHCI_USBSTS),
+                    (unsigned)(deviceEp(sr.deviceCtxMem->getBytesNoCopy(), 1)->dword0 & 0x7));
+            return false;
+        }
+        if (residual > len) return false;
+        if (done) *done = actual;
+        return true;
     }
-
-    // status stage direction is opposite the data direction, IN if there is no data
-    UInt32 statusDir = (len > 0 && !in) ? TRB_DIR_IN : (len > 0 ? 0 : TRB_DIR_IN);
-    UInt64 statusTRBPhys = ep0Base + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB);
-    pushTRB(sr.ep0Ring, sr.ep0Enqueue, sr.ep0Cycle, kRingTRBs,
-           0, 0, TRB_SET_TYPE(TRB_TYPE_STATUS_STAGE) | statusDir | TRB_IOC);
-
-    ringDoorbell(slotId, XHCI_DB_TARGET_CONTROL_EP0);
-
-    UInt8 cc = 0;
-    UInt64 eventTRB = 0;
-    bool ok = waitTransferEvent(slotId, 1, &cc, 1000, NULL, &eventTRB);
-    // a short data stage can complete before the status stage, so keep the dma storage
-    // and start no other control request until status completes
-    if (ok && cc == TRB_CC_SHORT_PACKET && eventTRB == dataTRBPhys)
-        ok = waitTransferEvent(slotId, 1, &cc, 1000, NULL, &eventTRB);
-    IOLockLock(fEventLock);
-    UInt32 residual = fXferDone[slotId][1].shortTRB == dataTRBPhys && dataTRBPhys
-        ? fXferDone[slotId][1].shortResidual : 0;
-    IOLockUnlock(fEventLock);
-    UInt32 actual = pdUSBTransferredLength(len, residual);
-    if (xferMem) dmaFlush(xferMem->getBytesNoCopy(), len);
-    if (ok && (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) && in && xferMem)
-        bcopy(xferMem->getBytesNoCopy(), buf, actual);
-    if (xferMem) xferMem->release();
-
-    if (ok && cc == TRB_CC_STALL) {
-        // a stalled control request halts ep0 in the xhc until it is reset
-        UInt8 cc1 = 0, cc2 = 0;
-
-        resetHaltedRing(slotId, 1, sr.ep0RingMem->getPhysicalAddress() + (UInt64)sr.ep0Enqueue * sizeof(XHCITRB),
-                        sr.ep0Cycle, &cc1, &cc2);
-        XHCI_Log("slot %u ep0 stalled request %u, ring reset cc=%u/%u", slotId, setup.bRequest, cc1, cc2);
-        return false;
-    }
-    if (!ok || (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET)) {
-        XferCompletion done = fXferDone[slotId][1];
-        XHCI_Log("control transfer failed slot=%u req=%u type=%02x value=%04x index=%04x "
-                "len=%u in=%d cc=%u ok=%d ep0Enq=%u cycle=%u "
-                "ev[param=%016llx status=%08x control=%08x] "
-                "trb[setup=%016llx data=%016llx status=%016llx] ERDP=%016llx USBSTS=%08x ep0state=%u",
-                slotId, setup.bRequest, setup.bmRequestType, setup.wValue,
-                setup.wIndex, len, in, cc, ok, sr.ep0Enqueue, sr.ep0Cycle,
-                (unsigned long long)done.param, done.status, done.control,
-                (unsigned long long)setupTRBPhys,
-                (unsigned long long)dataTRBPhys,
-                (unsigned long long)statusTRBPhys,
-                (unsigned long long)rtRead64(XHCI_RT_IR0 + XHCI_IR_ERDP), opRead32(XHCI_USBSTS),
-                (unsigned)(deviceEp(sr.deviceCtxMem->getBytesNoCopy(), 1)->dword0 & 0x7));
-        return false;
-    }
-    if (residual > len) return false;
-    if (done) *done = actual;
-    return true;
+    XHCI_Log("slot %u ep0 request %u failed after 8 attempts", slotId, setup.bRequest);
+    return false;
 }
 
 bool RavynXHCIPort::configureBulkEndpoints(UInt32 slotId, UInt8 inEp, UInt16 inMaxPkt,

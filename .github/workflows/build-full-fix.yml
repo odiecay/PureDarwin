@@ -1,0 +1,54 @@
+name: Build full image with xHCI control-transfer fix
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-full-fix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image-full:
+    name: Build full image
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+
+      - name: Build full image
+        run: nix build -L .#packages.x86_64-linux.image --out-link result
+
+      - name: Show image
+        run: |
+          ls -lh result/
+          df -h /
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-full-xhci-fix
+          path: result/*.img
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
